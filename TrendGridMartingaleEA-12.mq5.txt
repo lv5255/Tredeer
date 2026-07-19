@@ -1,0 +1,617 @@
+//+------------------------------------------------------------------+
+//|                                    TrendGridMartingaleEA.mq5      |
+//|   Directional Trend-Following Entry + Grid / Martingale Basket    |
+//|                                                                     |
+//|   DISCLAIMER: Grid / Martingale systems increase position size     |
+//|   into adverse moves and can produce large drawdowns or account    |
+//|   blow-ups if Max_Orders / Max_Basket_Loss_Currency are set too    |
+//|   loosely relative to account equity. Test extensively on a demo   |
+//|   account before any live use. Nothing here is financial advice.   |
+//+------------------------------------------------------------------+
+#property copyright "Generated EA - review and test before live use"
+#property version   "1.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+#include <Trade\PositionInfo.mqh>
+
+CTrade        trade;
+CPositionInfo posInfo;
+
+//======================================================================
+// INPUT PARAMETERS
+//======================================================================
+
+//--- General Trade Settings ------------------------------------------
+input group "=== General Trade Settings ==="
+input long    Magic_Number            = 55555;   // Unique EA identifier for order/position tagging
+input double  Max_Spread_Pips         = 3.0;      // Do not trade if current spread exceeds this (in pips)
+input int     Initial_Trades_Count    = 1;        // Number of trades opened simultaneously on first signal
+input int     Slippage_Points         = 30;       // Max allowed slippage in points for market orders
+
+//--- Trend & Entry Filters --------------------------------------------
+input group "=== Trend & Entry Filters ==="
+input ENUM_TIMEFRAMES H4_Timeframe    = PERIOD_H4; // Timeframe used for trend bias EMA
+input int     H4_EMA_Period           = 200;       // EMA period on H4 for trend bias
+input ENUM_MA_METHOD H4_EMA_Method    = MODE_EMA;  // MA method (kept as input for flexibility/optimization)
+input double  Body_Percent_Required   = 50.0;      // Minimum candle body size as % of full candle range
+
+//--- Grid & Martingale Settings ----------------------------------------
+input group "=== Grid & Martingale Settings ==="
+input double  Base_Lot                = 0.01;      // Lot size of the first (initial) order in a basket
+input double  Lot_Multiplier          = 1.5;       // Multiplier applied to previous lot for each new grid order
+input int     ATR_Period              = 14;        // ATR period used to compute dynamic grid step
+input ENUM_TIMEFRAMES ATR_Timeframe   = PERIOD_CURRENT; // Timeframe used for the ATR grid-step calculation
+input double  ATR_Grid_Multiplier     = 1.5;        // Grid step = ATR(index1) * this multiplier
+input int     Max_Orders              = 10;         // Maximum number of orders allowed in a single basket
+input int     Min_Seconds_Between_Grids = 60;       // Minimum seconds between two grid entries in the same basket
+
+//--- Basket Target & Risk Management ------------------------------------
+input group "=== Basket Target & Risk Management ==="
+input double  Target_Profit_Currency    = 5.0;      // Close entire basket when net floating profit >= this (account currency)
+input double  Max_Basket_Loss_Currency  = -100.0;   // Close entire basket when net floating loss <= this (account currency, negative)
+
+//======================================================================
+// GLOBAL STATE
+//======================================================================
+
+int    handleEMA_H4   = INVALID_HANDLE;
+int    handleATR      = INVALID_HANDLE;
+
+datetime lastBarTime  = 0;     // used to detect a genuine New Bar event on the trading timeframe
+int      lastErrorCode = 0;    // used to only log an error when the code actually changes
+
+//----------------------------------------------------------------------
+// Basket direction is derived from the open positions belonging to this
+// EA (matched by Magic_Number + Symbol). We don't need to persist it
+// across restarts because we always recompute it live from positions.
+//----------------------------------------------------------------------
+enum BASKET_DIRECTION
+  {
+   BASKET_NONE = 0,
+   BASKET_BUY  = 1,
+   BASKET_SELL = 2
+  };
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                    |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   trade.SetExpertMagicNumber(Magic_Number);
+   trade.SetDeviationInPoints(Slippage_Points);
+   trade.SetTypeFillingBySymbol(_Symbol);
+
+   handleEMA_H4 = iMA(_Symbol, H4_Timeframe, H4_EMA_Period, 0, H4_EMA_Method, PRICE_CLOSE);
+   handleATR    = iATR(_Symbol, ATR_Timeframe, ATR_Period);
+
+   if(handleEMA_H4 == INVALID_HANDLE || handleATR == INVALID_HANDLE)
+     {
+      Print("ERROR: Failed to create indicator handle(s). EMA handle=", handleEMA_H4,
+            " ATR handle=", handleATR);
+      return(INIT_FAILED);
+     }
+
+   lastBarTime = 0;
+   lastErrorCode = 0;
+
+   Print("TrendGridMartingaleEA initialized. Magic=", Magic_Number,
+         " Symbol=", _Symbol, " Period=", EnumToString((ENUM_TIMEFRAMES)_Period));
+
+   return(INIT_SUCCEEDED);
+  }
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                  |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   if(handleEMA_H4 != INVALID_HANDLE) IndicatorRelease(handleEMA_H4);
+   if(handleATR    != INVALID_HANDLE) IndicatorRelease(handleATR);
+  }
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                              |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+   //-------------------------------------------------------------
+   // 1) GRID & BASKET MANAGEMENT -> evaluated on EVERY TICK
+   //    (must run before/independently of the New Bar entry logic
+   //     so that profit targets / stop levels react immediately)
+   //-------------------------------------------------------------
+   ManageBasketExit();   // check target profit / max loss, close basket if hit
+   ManageGrid();         // check if a new grid order should be added
+
+   //-------------------------------------------------------------
+   // 2) INITIAL ENTRY LOGIC -> evaluated ONLY on a New Bar event
+   //-------------------------------------------------------------
+   if(IsNewBar())
+     {
+      CheckForNewEntry();
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Detects a New Bar event on the current trading timeframe          |
+//+------------------------------------------------------------------+
+bool IsNewBar()
+  {
+   datetime currentBarTime = iTime(_Symbol, _Period, 0);
+   if(currentBarTime != lastBarTime)
+     {
+      lastBarTime = currentBarTime;
+      return(true);
+     }
+   return(false);
+  }
+
+//+------------------------------------------------------------------+
+//| Logs an error message to the Journal ONLY if the error code       |
+//| differs from the previously logged one, to avoid log spam.        |
+//+------------------------------------------------------------------+
+void LogErrorIfChanged(string context)
+  {
+   int err = GetLastError();
+   if(err != 0 && err != lastErrorCode)
+     {
+      Print("ERROR [", context, "] code=", err, " desc=", trade.ResultRetcodeDescription());
+      lastErrorCode = err;
+     }
+   ResetLastError();
+  }
+
+//+------------------------------------------------------------------+
+//| Returns current spread in pips (adjusted for 3/5-digit brokers)   |
+//+------------------------------------------------------------------+
+double GetSpreadPips()
+  {
+   double point   = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   int    digits  = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   double spreadPts = (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+
+   // Pip size: for 3/5 digit (fractional pip) symbols, 1 pip = 10 points
+   double pipSize = point;
+   if(digits == 3 || digits == 5)
+      pipSize = point * 10.0;
+
+   double spreadPrice = spreadPts * point;
+   double spreadPips  = spreadPrice / pipSize;
+   return(spreadPips);
+  }
+
+//+------------------------------------------------------------------+
+//| Counts open positions for this EA/symbol and returns basket info  |
+//+------------------------------------------------------------------+
+int CountBasketOrders(BASKET_DIRECTION &direction, datetime &lastOrderTime, double &lastLot)
+  {
+   int count = 0;
+   direction = BASKET_NONE;
+   lastOrderTime = 0;
+   lastLot = 0.0;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic()  != Magic_Number) continue;
+
+      count++;
+
+      if(posInfo.PositionType() == POSITION_TYPE_BUY)
+         direction = BASKET_BUY;
+      else if(posInfo.PositionType() == POSITION_TYPE_SELL)
+         direction = BASKET_SELL;
+
+      datetime t = (datetime)posInfo.Time();
+      if(t > lastOrderTime)
+        {
+         lastOrderTime = t;
+         lastLot = posInfo.Volume();
+        }
+     }
+   return(count);
+  }
+
+//+------------------------------------------------------------------+
+//| Calculates net floating profit for the whole basket, including    |
+//| swap and commission, across all matching open positions.          |
+//+------------------------------------------------------------------+
+double CalculateBasketNetProfit()
+  {
+   double total = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic()  != Magic_Number) continue;
+
+      total += posInfo.Profit() + posInfo.Swap() + posInfo.Commission();
+     }
+   return(total);
+  }
+
+//+------------------------------------------------------------------+
+//| Determines H4 trend bias using Close[1] vs EMA[1] on H4            |
+//+------------------------------------------------------------------+
+bool GetH4TrendBias(bool &isBullish, bool &isBearish)
+  {
+   isBullish = false;
+   isBearish = false;
+
+   double emaBuf[];
+   ArraySetAsSeries(emaBuf, true);
+   if(CopyBuffer(handleEMA_H4, 0, 0, 3, emaBuf) < 3)
+     {
+      LogErrorIfChanged("CopyBuffer EMA H4");
+      return(false);
+     }
+
+   double h4Close1 = iClose(_Symbol, H4_Timeframe, 1);
+   if(h4Close1 == 0.0)
+     {
+      LogErrorIfChanged("iClose H4");
+      return(false);
+     }
+
+   double ema1 = emaBuf[1]; // index 1 = the completed H4 bar's EMA value
+
+   isBullish = (h4Close1 > ema1);
+   isBearish = (h4Close1 < ema1);
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Checks candle[1] on the trading timeframe for momentum trigger    |
+//+------------------------------------------------------------------+
+bool GetMomentumCandle(bool &isBullishCandle, bool &isBearishCandle, bool &bodyOk)
+  {
+   isBullishCandle = false;
+   isBearishCandle = false;
+   bodyOk = false;
+
+   double open1  = iOpen(_Symbol, _Period, 1);
+   double close1 = iClose(_Symbol, _Period, 1);
+   double high1  = iHigh(_Symbol, _Period, 1);
+   double low1   = iLow(_Symbol, _Period, 1);
+
+   if(open1 == 0.0 || close1 == 0.0)
+     {
+      LogErrorIfChanged("iOpen/iClose candle1");
+      return(false);
+     }
+
+   double range = high1 - low1;
+   double body  = MathAbs(close1 - open1);
+
+   if(range <= 0.0)
+      return(false);
+
+   double bodyPercent = (body / range) * 100.0;
+   bodyOk = (bodyPercent >= Body_Percent_Required);
+
+   isBullishCandle = (close1 > open1);
+   isBearishCandle = (close1 < open1);
+
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Evaluates entry conditions and opens the initial basket if valid  |
+//+------------------------------------------------------------------+
+void CheckForNewEntry()
+  {
+   // Do not open a new basket if one is already open for this symbol/magic
+   BASKET_DIRECTION dir;
+   datetime lastTime;
+   double   lastLot;
+   int existingCount = CountBasketOrders(dir, lastTime, lastLot);
+   if(existingCount > 0)
+      return; // an active basket already exists - grid logic will manage it
+
+   // Spread protection
+   double spreadPips = GetSpreadPips();
+   if(spreadPips > Max_Spread_Pips)
+     {
+      Print("Entry skipped: spread ", DoubleToString(spreadPips, 1),
+            " pips exceeds Max_Spread_Pips=", DoubleToString(Max_Spread_Pips, 1));
+      return;
+     }
+
+   // Trend bias (H4)
+   bool h4Bullish, h4Bearish;
+   if(!GetH4TrendBias(h4Bullish, h4Bearish))
+      return;
+
+   // Momentum candle (trading timeframe, index 1)
+   bool candleBullish, candleBearish, bodyOk;
+   if(!GetMomentumCandle(candleBullish, candleBearish, bodyOk))
+      return;
+
+   if(!bodyOk)
+      return; // candle body too small relative to range
+
+   bool buySignal  = (h4Bullish && candleBullish);
+   bool sellSignal = (h4Bearish && candleBearish);
+
+   if(buySignal)
+     {
+      Print("BUY signal confirmed: H4 bullish bias + bullish momentum candle. Opening initial basket.");
+      OpenInitialBasket(ORDER_TYPE_BUY);
+     }
+   else if(sellSignal)
+     {
+      Print("SELL signal confirmed: H4 bearish bias + bearish momentum candle. Opening initial basket.");
+      OpenInitialBasket(ORDER_TYPE_SELL);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Opens Initial_Trades_Count market orders in the given direction,  |
+//| looping with a Sleep(200) delay between each send to protect the  |
+//| broker server from request flooding.                              |
+//+------------------------------------------------------------------+
+void OpenInitialBasket(ENUM_ORDER_TYPE orderType)
+  {
+   double lot = NormalizeLot(Base_Lot);
+
+   for(int i = 0; i < Initial_Trades_Count; i++)
+     {
+      // Re-check spread before every single send, conditions can change fast
+      if(GetSpreadPips() > Max_Spread_Pips)
+        {
+         Print("Aborting remaining initial orders: spread widened beyond Max_Spread_Pips.");
+         break;
+        }
+
+      bool sent = SendMarketOrder(orderType, lot, "InitialEntry");
+      if(!sent)
+         LogErrorIfChanged("OpenInitialBasket");
+
+      Sleep(200); // anti-spam / broker protection delay
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Sends a single market order (buy or sell) with proper comment      |
+//+------------------------------------------------------------------+
+bool SendMarketOrder(ENUM_ORDER_TYPE orderType, double lot, string commentTag)
+  {
+   double price;
+   bool   result;
+
+   if(orderType == ORDER_TYPE_BUY)
+     {
+      price  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      result = trade.Buy(lot, _Symbol, price, 0.0, 0.0, commentTag);
+     }
+   else
+     {
+      price  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      result = trade.Sell(lot, _Symbol, price, 0.0, 0.0, commentTag);
+     }
+
+   if(!result)
+     {
+      Print("SendMarketOrder failed. Type=", EnumToString(orderType),
+            " Lot=", DoubleToString(lot, 2),
+            " RetCode=", trade.ResultRetcode(),
+            " Desc=", trade.ResultRetcodeDescription());
+      return(false);
+     }
+   return(true);
+  }
+
+//+------------------------------------------------------------------+
+//| Normalizes a lot size to the symbol's volume step/min/max          |
+//+------------------------------------------------------------------+
+double NormalizeLot(double rawLot)
+  {
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   if(lotStep <= 0.0) lotStep = 0.01;
+
+   double normalized = MathRound(rawLot / lotStep) * lotStep;
+
+   if(normalized < minLot) normalized = minLot;
+   if(normalized > maxLot) normalized = maxLot;
+
+   return(normalized);
+  }
+
+//+------------------------------------------------------------------+
+//| Computes current dynamic grid step in price terms:                |
+//|   Grid Step = ATR(index 1) * ATR_Grid_Multiplier                  |
+//+------------------------------------------------------------------+
+bool GetGridStepPrice(double &stepPrice)
+  {
+   stepPrice = 0.0;
+
+   double atrBuf[];
+   ArraySetAsSeries(atrBuf, true);
+   if(CopyBuffer(handleATR, 0, 0, 3, atrBuf) < 3)
+     {
+      LogErrorIfChanged("CopyBuffer ATR");
+      return(false);
+     }
+
+   double atr1 = atrBuf[1]; // ATR value of the completed bar at index 1
+   stepPrice = atr1 * ATR_Grid_Multiplier;
+   return(stepPrice > 0.0);
+  }
+
+//+------------------------------------------------------------------+
+//| Grid management: adds a new averaging order in the basket          |
+//| direction if price has moved against the basket by at least the   |
+//| dynamic ATR-based step, subject to Max_Orders and the minimum      |
+//| time-between-grids anti-spam guard.                                |
+//+------------------------------------------------------------------+
+void ManageGrid()
+  {
+   BASKET_DIRECTION dir;
+   datetime lastOrderTime;
+   double   lastLot;
+
+   int count = CountBasketOrders(dir, lastOrderTime, lastLot);
+   if(count == 0 || dir == BASKET_NONE)
+      return; // no active basket to grid
+
+   if(count >= Max_Orders)
+      return; // basket already at maximum allowed size
+
+   // Anti-spam: enforce minimum seconds since the last order in this basket
+   datetime nowTime = TimeCurrent();
+   if((nowTime - lastOrderTime) < Min_Seconds_Between_Grids)
+      return;
+
+   // Spread protection also applies to grid orders
+   if(GetSpreadPips() > Max_Spread_Pips)
+      return;
+
+   double gridStepPrice;
+   if(!GetGridStepPrice(gridStepPrice))
+      return;
+
+   // Find the worst-priced (most adverse) open position in the basket to
+   // measure grid distance from, which is the standard grid approach:
+   // each new level is placed relative to the last-opened order's price.
+   double lastOrderPrice = GetLastBasketOrderPrice();
+   if(lastOrderPrice <= 0.0)
+      return;
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   bool triggered = false;
+
+   if(dir == BASKET_BUY)
+     {
+      // Price moved against a BUY basket when current Bid is below the
+      // last order's open price by at least one grid step.
+      if((lastOrderPrice - bid) >= gridStepPrice)
+         triggered = true;
+     }
+   else if(dir == BASKET_SELL)
+     {
+      // Price moved against a SELL basket when current Ask is above the
+      // last order's open price by at least one grid step.
+      if((ask - lastOrderPrice) >= gridStepPrice)
+         triggered = true;
+     }
+
+   if(!triggered)
+      return;
+
+   // Martingale lot sizing: previous lot * multiplier
+   double newLot = NormalizeLot(lastLot * Lot_Multiplier);
+
+   ENUM_ORDER_TYPE orderType = (dir == BASKET_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+
+   Print("Grid trigger: opening averaging order #", (count + 1),
+         " Lot=", DoubleToString(newLot, 2),
+         " Direction=", EnumToString(orderType),
+         " GridStep(price)=", DoubleToString(gridStepPrice, _Digits));
+
+   bool sent = SendMarketOrder(orderType, newLot, "GridOrder_" + IntegerToString(count + 1));
+   if(!sent)
+      LogErrorIfChanged("ManageGrid");
+
+   Sleep(200); // anti-spam / broker protection delay after grid order
+  }
+
+//+------------------------------------------------------------------+
+//| Returns the open price of the most recently opened basket order   |
+//+------------------------------------------------------------------+
+double GetLastBasketOrderPrice()
+  {
+   datetime bestTime = 0;
+   double   bestPrice = 0.0;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic()  != Magic_Number) continue;
+
+      datetime t = (datetime)posInfo.Time();
+      if(t >= bestTime)
+        {
+         bestTime  = t;
+         bestPrice = posInfo.PriceOpen();
+        }
+     }
+   return(bestPrice);
+  }
+
+//+------------------------------------------------------------------+
+//| Checks basket net profit/loss against Target_Profit_Currency and  |
+//| Max_Basket_Loss_Currency, and closes the whole basket if hit.     |
+//+------------------------------------------------------------------+
+void ManageBasketExit()
+  {
+   BASKET_DIRECTION dir;
+   datetime lastOrderTime;
+   double   lastLot;
+
+   int count = CountBasketOrders(dir, lastOrderTime, lastLot);
+   if(count == 0)
+      return; // nothing to manage
+
+   double netProfit = CalculateBasketNetProfit();
+
+   if(netProfit >= Target_Profit_Currency)
+     {
+      Print("Basket TAKE PROFIT hit. NetProfit=", DoubleToString(netProfit, 2),
+            " Target=", DoubleToString(Target_Profit_Currency, 2), " -> closing basket.");
+      CloseEntireBasket();
+      return;
+     }
+
+   if(netProfit <= Max_Basket_Loss_Currency)
+     {
+      Print("Basket SOFT STOP hit. NetProfit=", DoubleToString(netProfit, 2),
+            " MaxLoss=", DoubleToString(Max_Basket_Loss_Currency, 2), " -> closing basket.");
+      CloseEntireBasket();
+      return;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Closes every open position belonging to this EA/symbol via         |
+//| market close, with a Sleep(200) delay between each close request.  |
+//+------------------------------------------------------------------+
+void CloseEntireBasket()
+  {
+   // Collect tickets first because PositionsTotal()/indices shift as we close
+   ulong tickets[];
+   int   total = 0;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol) continue;
+      if(posInfo.Magic()  != Magic_Number) continue;
+
+      ArrayResize(tickets, total + 1);
+      tickets[total] = posInfo.Ticket();
+      total++;
+     }
+
+   for(int i = 0; i < total; i++)
+     {
+      bool closed = trade.PositionClose(tickets[i], Slippage_Points);
+      if(!closed)
+        {
+         Print("CloseEntireBasket: failed to close ticket ", tickets[i],
+               " RetCode=", trade.ResultRetcode(),
+               " Desc=", trade.ResultRetcodeDescription());
+         LogErrorIfChanged("CloseEntireBasket");
+        }
+      Sleep(200); // anti-spam / broker protection delay between closes
+     }
+
+   Print("CloseEntireBasket: attempted to close ", total, " position(s).");
+  }
+//+------------------------------------------------------------------+
